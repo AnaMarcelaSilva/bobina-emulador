@@ -521,9 +521,14 @@ func (d *desenhista) code128(b []byte) (codigobarras.Simbolo, error) {
 		}
 		if b[i] == '{' {
 			i++ // "{{" é a própria chave
+			if i >= len(b) {
+				break // "{" sozinha no fim
+			}
 		}
 		c := b[i]
 		switch conjunto {
+		case 0:
+			return codigobarras.Simbolo{}, fmt.Errorf("Code 128 sem o conjunto inicial: os dados têm de começar com {A, {B ou {C")
 		case 'C':
 			if c > 99 {
 				return codigobarras.Simbolo{}, fmt.Errorf("Code 128: no conjunto C cada byte vai de 0 a 99, veio %d", c)
@@ -535,6 +540,9 @@ func (d *desenhista) code128(b []byte) (codigobarras.Simbolo, error) {
 			valores = append(valores, int(c))
 			fmt.Fprintf(&texto, "%02d", c)
 		case 'A':
+			if c > 95 {
+				return codigobarras.Simbolo{}, fmt.Errorf("Code 128: o conjunto A não tem o caractere 0x%02X (use {B para minúsculas)", c)
+			}
 			if c < 32 {
 				valores = append(valores, int(c)+64)
 			} else {
@@ -542,6 +550,9 @@ func (d *desenhista) code128(b []byte) (codigobarras.Simbolo, error) {
 			}
 			texto.WriteByte(c)
 		default:
+			if c < 32 || c > 127 {
+				return codigobarras.Simbolo{}, fmt.Errorf("Code 128: o conjunto B não tem o caractere 0x%02X", c)
+			}
 			valores = append(valores, int(c)-32)
 			texto.WriteByte(c)
 		}
@@ -574,6 +585,10 @@ func (d *desenhista) qr(c Comando) {
 	case 69:
 		d.qrNivel = "LMQH"[c.Parametro(7)%48%4]
 	case 80:
+		if len(b) < 8 {
+			d.qrDados = nil // GS ( k sem o byte "m" nem dados
+			return
+		}
 		d.qrDados = append([]byte{}, b[8:]...)
 	case 81:
 		d.fecharLinha(false)

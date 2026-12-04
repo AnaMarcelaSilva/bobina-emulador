@@ -1,6 +1,7 @@
-// Tela do Bobina: um balcão de guichês. Cada impressora visível é uma coluna
-// com o número do último trabalho em LED e o papel saindo embaixo. Controles e
-// diagnóstico ficam atrás de um clique (popover ou painel lateral).
+// Tela do Bobina: um balcão de guichês. Cada impressora visível é um painel
+// com o contador de impressos em LED e a boca da impressora, de onde o papel
+// sai. Controles e diagnóstico ficam atrás de um clique (popover ou painel
+// lateral).
 "use strict";
 
 const $ = (s, el = document) => el.querySelector(s);
@@ -93,13 +94,25 @@ const ATRASOS = [[0, "Nenhum"], [200, "200 ms"], [500, "500 ms"], [1000, "1 s"],
 function saude(r) {
   const e = r.estado;
   if (!e.ligada) return { classe: "", texto: "Desligada", faixa: null };
-  if (r.erro) return { classe: "erro", texto: "Não iniciou", faixa: { classe: "", texto: r.erro } };
+  if (r.erro) return { classe: "erro", texto: "Erro", faixa: { classe: "", texto: r.erro, porta: r.portaSugerida, configurar: true } };
   const chaves = CHAVES[r.linguagem];
   const erros = chaves.filter((c) => !c.aviso && !c.neutro && e[c.campo]).map((c) => c.rotulo);
   if (erros.length) return { classe: "erro", texto: erros.join(", "), faixa: { classe: "", texto: erros.join(" · "), normalizar: true } };
   const avisos = chaves.filter((c) => c.aviso && e[c.campo]).map((c) => c.rotulo);
   if (avisos.length) return { classe: "alerta", texto: avisos.join(", "), faixa: { classe: "alerta", texto: avisos.join(" · "), normalizar: true } };
   return { classe: "ok", texto: "Pronta", faixa: null };
+}
+
+// rotuloEstado é o que aparece no botão Estado: "Papel OK", "Sem papel"...
+function rotuloEstado(r) {
+  const e = r.estado;
+  const ativas = CHAVES[r.linguagem].filter((c) => e[c.campo]);
+  const tom = ativas.some((c) => !c.aviso && !c.neutro) ? "erro" : ativas.some((c) => c.aviso) ? "alerta" : "";
+  if (!ativas.length) {
+    const extra = e.respostas !== "todas" || e.atrasoMs > 0;
+    return { texto: extra ? "Status alterado" : r.linguagem === "zpl" ? "Etiqueta OK" : "Papel OK", tom: extra ? "alerta" : "" };
+  }
+  return { texto: ativas.length === 1 ? ativas[0].rotulo : `${ativas[0].rotulo} +${ativas.length - 1}`, tom };
 }
 
 // fora do padrão: algo no estado que muda as respostas, mesmo sem erro.
@@ -113,11 +126,12 @@ async function mudarEstado(id, mudanca) {
   } catch (err) { toast(err.message, true); }
 }
 
+function nomeLinguagem(r) {
+  return r.linguagem === "zpl" ? "ZPL" : r.modoComandos === "bematech" ? "ESC/Bematech" : "ESC/POS";
+}
+
 function nomeConexao(r) {
-  const ling = r.linguagem === "zpl" ? "ZPL" : r.modoComandos === "bematech" ? "ESC/Bematech" : "ESC/POS";
-  if (r.conexao === "rede") return ling;
-  if (r.conexao === "serial") return `${ling} · serial`;
-  return `${ling} · pasta`;
+  return `${nomeLinguagem(r)} · ${{ rede: "rede", serial: "serial", pasta: "pasta" }[r.conexao] || r.conexao}`;
 }
 
 // O que copiar e mostrar como "onde ligar o sistema".
@@ -140,7 +154,7 @@ function poligono(x, y, horizontal, c) {
 }
 
 function ledSVG(numero) {
-  const texto = numero ? String(numero % 10000).padStart(4, "0") : "    ";
+  const texto = String(numero % 10000).padStart(4, "0");
   let s = "";
   [...texto].forEach((ch, i) => {
     const x = 4 + i * 18;
@@ -151,7 +165,7 @@ function ledSVG(numero) {
     };
     for (const [nome, pts] of Object.entries(seg)) s += `<polygon class="seg${acesos.includes(nome) ? " aceso" : ""}" points="${pts}"/>`;
   });
-  return `<svg class="senha" viewBox="0 0 78 26" style="width:${24 * 78 / 26}px" role="img" aria-label="${numero ? "Último trabalho " + numero : "Nenhum trabalho"}"><g transform="skewX(-6) translate(2 0)">${s}</g></svg>`;
+  return `<svg class="senha" viewBox="0 0 78 26" style="width:${28 * 78 / 26}px" aria-hidden="true"><g transform="skewX(-6) translate(2 0)">${s}</g></svg>`;
 }
 
 // ------------------------------------------------------------------ largura das colunas
@@ -168,16 +182,19 @@ function medirCaractere() {
   sonda.remove();
 }
 
-// Abaixo disso a linha de ações não cabe.
-const MIN_COLUNA = 384;
+// Abaixo disso a linha de ações não cabe nem com os rótulos escondidos.
+const MIN_COLUNA = 400;
 
-// A coluna tem a largura exata da bobina (ou da etiqueta) mais a moldura.
-function larguraGuiche(r) {
-  const papel = r.linguagem === "zpl"
+function larguraPapel(r) {
+  if (!largCaractere) medirCaractere();
+  return r.linguagem === "zpl"
     ? r.larguraMM * 5.2 * app.zoom + 16
     : (r.colunas + 0.5) * largCaractere * app.zoom + 32;
-  if (!largCaractere) medirCaractere();
-  return Math.max(MIN_COLUNA, Math.round(papel + 28));
+}
+
+// O painel tem a largura da bobina (ou da etiqueta) mais o poço em volta.
+function larguraGuiche(r) {
+  return Math.max(MIN_COLUNA, Math.round(larguraPapel(r) + 44));
 }
 
 // ------------------------------------------------------------------ topo: guichês
@@ -186,9 +203,9 @@ function renderGuiches() {
   $("#guiches").innerHTML = app.impressoras.map((r) => {
     const s = saude(r);
     const visivel = app.visiveis.has(r.id);
-    return `<button class="ctl" data-id="${esc(r.id)}" aria-pressed="${visivel}"
-      title="${visivel ? "Tirar do balcão" : "Mostrar no balcão"}">
-      <span class="ponto ${s.classe}" aria-hidden="true"></span>${esc(r.nome)}<span class="so-leitor">, ${esc(s.texto)}</span></button>`;
+    return `<button class="aba-imp" data-id="${esc(r.id)}" aria-pressed="${visivel}"
+      title="${esc(s.texto)} · ${visivel ? "clique para tirar do balcão" : "clique para mostrar no balcão"}">
+      <span class="ponto ${s.classe}" aria-hidden="true"></span>${esc(r.nome)}${s.classe === "erro" && r.estado.ligada ? `<span class="estado-aba" aria-hidden="true">erro</span>` : ""}<span class="so-leitor">, ${esc(s.texto)}</span></button>`;
   }).join("");
 }
 
@@ -231,28 +248,34 @@ function criarColuna(r) {
   const el = document.createElement("section");
   el.className = "guiche";
   el.dataset.id = r.id;
+  el.setAttribute("aria-label", r.nome);
   el.innerHTML = `
     <header class="guiche-cab">
       <div class="guiche-linha">
         <div class="guiche-id">
-          <h2><span class="ponto" aria-hidden="true"></span><span class="nome"></span></h2>
-          <div class="guiche-con"><span class="ling"></span><button data-acao="copiar" title="Copiar endereço"><span></span>${icone("i-copiar")}</button></div>
+          <h2><span class="nome"></span><span class="situacao"></span></h2>
+          <div class="guiche-con"><span class="tecnico"></span><button class="copiar" data-acao="copiar" title="Copiar o endereço" aria-label="Copiar o endereço">${icone("i-copiar")}</button></div>
         </div>
-        <div class="visor"></div>
+        <div class="visor" role="img"><span class="visor-rotulo"></span><span class="visor-digitos"></span></div>
       </div>
       <div class="guiche-acoes">
         <label class="energia" title="Ligar ou desligar">
           <input type="checkbox" data-acao="energia" aria-label="Ligada"><span class="energia-trilho"></span><span class="energia-txt"></span>
         </label>
-        <button class="ctl" data-acao="estado" aria-haspopup="true">${icone("i-ajustes")}Estado<span class="marcador" hidden></span>${icone("i-seta", "seta")}</button>
-        <button class="ctl" data-acao="imprimir" aria-haspopup="true">${icone("i-impressora")}Imprimir${icone("i-seta", "seta")}</button>
+        <div class="grupo" role="group" aria-label="Simular e imprimir">
+          <button class="ctl" data-acao="estado" aria-haspopup="true" title="Simular sem papel, tampa aberta, falta de resposta…"><span class="tom" aria-hidden="true"></span><span class="estado-rotulo"></span>${icone("i-seta", "seta")}</button>
+          <button class="ctl" data-acao="imprimir" aria-haspopup="true">${icone("i-impressora")}<span class="rotulo-imprimir">Imprimir</span>${icone("i-seta", "seta")}</button>
+        </div>
         <span class="espaco"></span>
-        <button class="ctl" data-acao="detalhes" title="Atividade e respostas de status">${icone("i-atividade")}<span class="rotulo-opcional">Atividade</span></button>
-        <button class="ctl icone" data-acao="mais" aria-haspopup="true" title="Opções da impressora" aria-label="Opções da impressora">${icone("i-engrenagem")}</button>
+        <button class="ctl fantasma" data-acao="detalhes" title="Atividade, respostas de status e uso em testes">${icone("i-atividade")}<span class="rotulo-atividade">Atividade</span></button>
+        <button class="ctl fantasma icone" data-acao="mais" aria-haspopup="true" title="Configurações da impressora" aria-label="Configurações da impressora">${icone("i-engrenagem")}</button>
       </div>
     </header>
-    <div class="guiche-alerta" role="alert" hidden>${icone("i-alerta")}<span></span><button class="ctl" data-acao="normalizar">Normalizar</button></div>
-    <div class="guiche-papel"></div>`;
+    <div class="guiche-alerta" role="alert" hidden>${icone("i-alerta")}<span class="alerta-texto"></span><span class="alerta-acoes"></span></div>
+    <div class="guiche-poco">
+      <div class="boca" aria-hidden="true"><div class="fenda"></div></div>
+      <div class="guiche-papel"></div>
+    </div>`;
   return el;
 }
 
@@ -262,39 +285,61 @@ function atualizarColuna(r) {
   if (!el) return;
   const s = saude(r);
   el.style.setProperty("--largura", larguraGuiche(r) + "px");
+  el.style.setProperty("--papel-largura", Math.round(larguraPapel(r)) + "px");
   const desligadoAntes = el.classList.contains("desligado");
   el.classList.toggle("desligado", !r.estado.ligada);
-  $(".guiche-id .ponto", el).className = "ponto " + s.classe;
   $(".guiche-id .nome", el).textContent = r.nome;
-  $(".guiche-id h2", el).title = s.texto;
-  $(".ling", el).textContent = nomeConexao(r) + " ·";
-  $(".guiche-con button span", el).textContent = enderecoUtil(r);
-  const ultimo = app.trabalhos[r.id]?.[0]?.numero || 0;
+  const situacao = $(".situacao", el);
+  situacao.className = "situacao " + s.classe;
+  situacao.textContent = s.texto;
+  situacao.title = s.texto;
+  // Subtítulo técnico: linguagem · conexão · onde ligar o sistema.
+  $(".tecnico", el).innerHTML = `${esc(nomeConexao(r))} · <b>${esc(enderecoUtil(r))}</b>`;
+  $(".tecnico", el).title = r.endereco || enderecoUtil(r);
+
+  // O visor conta o que saiu no papel nesta sessão (até limpar).
+  const impressos = r.impressos || 0;
   const visor = $(".visor", el);
-  if (visor.dataset.n !== String(ultimo)) {
-    visor.innerHTML = ledSVG(ultimo);
-    visor.dataset.n = ultimo;
+  const tipo = r.linguagem === "zpl" ? "etiquetas" : "cupons";
+  $(".visor-rotulo", visor).textContent = tipo;
+  visor.classList.toggle("ativo", r.estado.ligada && impressos > 0);
+  visor.setAttribute("aria-label", `${impressos} ${impressos === 1 ? tipo.slice(0, -1) : tipo} impresso${impressos === 1 ? "" : "s"} nesta sessão`);
+  visor.title = `${tipo[0].toUpperCase() + tipo.slice(1)} impressos nesta sessão (zera ao limpar o papel)`;
+  if (visor.dataset.n !== String(impressos)) {
+    $(".visor-digitos", visor).innerHTML = ledSVG(impressos);
+    visor.dataset.n = impressos;
   }
+
   const energia = $("[data-acao=energia]", el);
   energia.checked = r.estado.ligada;
   energia.setAttribute("aria-label", r.estado.ligada ? "Ligada" : "Desligada");
   $(".energia-txt", el).textContent = r.estado.ligada ? "Ligada" : "Desligada";
   // Desligada não recebe nada: imprimir e simular estado não fazem sentido.
-  $("[data-acao=estado]", el).disabled = !r.estado.ligada;
+  const botaoEstado = $("[data-acao=estado]", el);
+  botaoEstado.disabled = !r.estado.ligada;
   $("[data-acao=imprimir]", el).disabled = !r.estado.ligada;
-  const marcador = $(".marcador", el);
-  const alteradas = CHAVES[r.linguagem].filter((c) => r.estado[c.campo]).length + (r.estado.respostas !== "todas") + (r.estado.atrasoMs > 0);
-  marcador.hidden = !r.estado.ligada || alteradas === 0;
-  marcador.textContent = alteradas;
-  marcador.title = `${alteradas} simulação(ões) ativa(s)`;
+  const rot = rotuloEstado(r);
+  $(".estado-rotulo", botaoEstado).textContent = r.estado.ligada ? rot.texto : "Estado";
+  $(".tom", botaoEstado).className = "tom " + rot.tom;
+  $(".tom", botaoEstado).hidden = !r.estado.ligada;
+
   const faixa = $(".guiche-alerta", el);
   faixa.hidden = !s.faixa;
   if (s.faixa) {
     faixa.className = "guiche-alerta " + s.faixa.classe;
-    $("span", faixa).textContent = s.faixa.texto;
-    $("button", faixa).hidden = !s.faixa.normalizar;
+    // A sugestão de porta vira botão; não precisa repetir no texto.
+    $(".alerta-texto", faixa).textContent = s.faixa.porta ? s.faixa.texto.replace(/\s*Sugestão:.*$/, "") : s.faixa.texto;
+    const acoes = [];
+    if (s.faixa.porta) acoes.push(`<button class="ctl" data-acao="usar-porta" data-porta="${s.faixa.porta}">Usar a porta ${s.faixa.porta}</button>`);
+    if (s.faixa.configurar) acoes.push(`<button class="ctl" data-acao="configurar">Configurar</button>`);
+    if (s.faixa.normalizar) acoes.push(`<button class="ctl" data-acao="normalizar">Voltar ao normal</button>`);
+    $(".alerta-acoes", faixa).innerHTML = acoes.join("");
   }
-  if (desligadoAntes !== !r.estado.ligada && !(app.trabalhos[r.id] || []).length) renderPapel(r.id, el);
+  const erroAntes = el.classList.contains("com-erro");
+  el.classList.toggle("com-erro", !!r.erro);
+  const mudouVazio = desligadoAntes !== !r.estado.ligada || erroAntes !== !!r.erro || $(".vazio-guiche", el)?.dataset.end !== enderecoUtil(r);
+  if (mudouVazio && !(app.trabalhos[r.id] || []).length) renderPapel(r.id, el);
+  else atualizarFimBobina(r.id, el);
 }
 
 function renderPapel(id, coluna = $(`.guiche[data-id="${CSS.escape(id)}"]`)) {
@@ -307,21 +352,56 @@ function renderPapel(id, coluna = $(`.guiche[data-id="${CSS.escape(id)}"]`)) {
     return;
   }
   papel.replaceChildren(...lista.map((t) => cartaoTrabalho(t)));
+  atualizarFimBobina(id, coluna);
+}
+
+// fim da bobina: depois do trabalho mais antigo, quantos são e o Limpar.
+function atualizarFimBobina(id, coluna) {
+  const papel = $(".guiche-papel", coluna);
+  const lista = app.trabalhos[id] || [];
+  let fim = $(".fim-bobina", papel);
+  if (!lista.length) { fim?.remove(); return; }
+  if (!fim) {
+    fim = document.createElement("div");
+    fim.className = "fim-bobina";
+    fim.innerHTML = `<span></span><button data-acao="limpar" title="Apaga os trabalhos e zera o contador">${icone("i-lixo")}Limpar papel</button>`;
+  }
+  papel.append(fim); // sempre por último
+  const r = buscar(id);
+  const tipo = r?.linguagem === "zpl" ? ["etiqueta", "etiquetas"] : ["cupom", "cupons"];
+  const naoImpressos = lista.filter((t) => !t.impresso).length;
+  $("span", fim).textContent = `${lista.length} ${tipo[lista.length === 1 ? 0 : 1]} na bobina` + (naoImpressos ? ` · ${naoImpressos} não impresso${naoImpressos > 1 ? "s" : ""}` : "");
 }
 
 function textoVazio(r) {
   if (!r.estado.ligada) {
-    return `<div class="vazio-guiche">
-      <p>Desligada: nada é recebido nem respondido.</p>
+    return `<div class="vazio-guiche desligada" data-end="${esc(enderecoUtil(r))}">
+      <span class="vazio-icone">${icone("i-energia")}</span>
+      <h3>Desligada</h3>
+      <p>Nada é recebido nem respondido. ${r.conexao === "rede" ? "A porta fica livre para outro programa." : ""}</p>
       <button class="ctl" data-acao="ligar">${icone("i-energia")}Ligar</button>
     </div>`;
   }
   const oQue = r.linguagem === "zpl" ? "etiquetas" : "cupons";
-  const onde = r.conexao === "pasta" ? `Esperando arquivos .prn em` : `Esperando ${oQue} em`;
-  return `<div class="vazio-guiche">
-    <p>${onde} <button class="endereco" data-acao="copiar" title="Copiar"><span>${esc(enderecoUtil(r))}</span>${icone("i-copiar")}</button></p>
-    <small>Ou arraste um arquivo para cá.</small>
-    <button class="ctl" data-acao="exemplo">${icone("i-impressora")}Imprimir exemplo</button>
+  const rotulo = { rede: "Porta", serial: "Serial", pasta: "Pasta" }[r.conexao] || "Endereço";
+  if (r.erro) {
+    return `<div class="vazio-guiche com-erro" data-end="${esc(enderecoUtil(r))}">
+      <span class="vazio-icone">${icone("i-alerta")}</span>
+      <h3>Não está recebendo ${oQue}</h3>
+      <p>Resolva o aviso acima; o Bobina tenta de novo sozinho a cada 3 segundos. Enquanto isso, o exemplo e o arrastar arquivo continuam funcionando.</p>
+      <button class="ctl" data-acao="exemplo">${icone("i-impressora")}Imprimir exemplo</button>
+    </div>`;
+  }
+  const dica = r.conexao === "pasta"
+    ? "Cada arquivo .prn que aparecer na pasta é impresso aqui."
+    : r.conexao === "serial" ? "Configure o sistema para imprimir nesta porta serial." : "Aponte o sistema para este endereço (RAW, como a porta 9100).";
+  return `<div class="vazio-guiche" data-end="${esc(enderecoUtil(r))}">
+    <span class="vazio-icone">${icone("i-impressora")}</span>
+    <h3>Esperando ${oQue}</h3>
+    <p>${esc(dica)}</p>
+    <button class="endereco" data-acao="copiar" title="Copiar"><span class="rot">${rotulo}</span><span>${esc(enderecoUtil(r))}</span>${icone("i-copiar")}</button>
+    <span class="ou">${icone("i-soltar")}Ou arraste um arquivo .prn para cá</span>
+    <button class="ctl primario" data-acao="exemplo">${icone("i-impressora")}Imprimir exemplo</button>
   </div>`;
 }
 
@@ -333,10 +413,17 @@ function cartaoTrabalho(t, novo = false) {
   if (!t.impresso) selos.push(`<span class="selo falha">${icone("i-alerta")}Não impresso: ${esc(t.motivo)}</span>`);
   if (t.avisos?.length) selos.push(`<span class="selo aviso">${icone("i-alerta")}${t.avisos.length} aviso${t.avisos.length > 1 ? "s" : ""}</span>`);
   if (t.quantidade > 1) selos.push(`<span class="selo qtd">${t.quantidade} cópias</span>`);
+  const nome = t.linguagem === "zpl" ? "etiqueta" : "cupom";
   const visual = t.linguagem === "zpl"
     ? `<div class="papel etiqueta-papel" role="button" tabindex="0" style="--mm:${t.larguraMM}" aria-label="Inspecionar etiqueta ${t.numero}">${t.visual}</div>`
     : `<div class="papel" role="button" tabindex="0" aria-label="Inspecionar cupom ${t.numero}">${t.visual}</div>`;
-  el.innerHTML = `<div class="trabalho-meta"><b>${String(t.numero).padStart(4, "0")}</b><span>${hora(t.recebido)}</span><span>${esc(t.origem)}</span>${selos.join("")}</div>${visual}`;
+  el.innerHTML = `<div class="folha">${visual}</div>
+    <div class="trabalho-meta"><b>${String(t.numero).padStart(4, "0")}</b><span>${hora(t.recebido)}</span><span class="origem">${esc(t.origem)}</span>${selos.join("")}
+      <span class="trabalho-acoes">
+        <button data-t="inspecionar" title="Ver comandos, bytes e avisos">${icone("i-lupa")}Inspecionar</button>
+        <button data-t="baixar" title="Salvar os bytes deste ${nome} em .prn na pasta Downloads">${icone("i-baixar")}.prn</button>
+        <button data-t="reimprimir" title="Imprimir de novo" aria-label="Reimprimir">${icone("i-refazer")}</button>
+      </span></div>`;
   return el;
 }
 
@@ -350,9 +437,10 @@ function adicionarTrabalho(t) {
   const papel = $(".guiche-papel", coluna);
   papel.querySelector(".vazio-guiche")?.remove();
   papel.prepend(cartaoTrabalho(t, true));
-  while (papel.children.length > 200) papel.lastChild.remove();
+  while ($$(".trabalho", papel).length > 200) $$(".trabalho", papel).pop().remove();
+  atualizarFimBobina(t.impressora, coluna);
   papel.scrollTo({ top: 0, behavior: "smooth" });
-  // O sinal do painel: o número troca e o cabeçalho pisca uma vez.
+  // O sinal do painel: o contador troca e o visor pisca uma vez.
   const r = buscar(t.impressora);
   if (r) atualizarColuna(r);
   coluna.classList.remove("chamou");
@@ -448,17 +536,40 @@ function popMais(r, ancora) {
     pop.hidePopover();
     switch (b.dataset.m) {
       case "configurar": abrirConfig(r); break;
-      case "limpar":
-        await api("DELETE", `/api/impressoras/${r.id}/trabalhos`).catch((err) => toast(err.message, true));
-        app.trabalhos[r.id] = [];
-        app.eventos[r.id] = [];
-        renderPapel(r.id);
-        atualizarColuna(r); // o visor volta a ficar apagado
-        if (app.lateral?.id === r.id) renderLateral();
-        break;
+      case "limpar": limparPapel(r); break;
       case "ocultar": alternarVisivel(r.id); break;
     }
   });
+}
+
+async function limparPapel(r) {
+  try { await api("DELETE", `/api/impressoras/${r.id}/trabalhos`); }
+  catch (err) { toast(err.message, true); return; }
+  app.trabalhos[r.id] = [];
+  app.eventos[r.id] = [];
+  renderPapel(r.id);
+  atualizarColuna(buscar(r.id) || r); // o visor volta a zero
+  if (app.lateral?.id === r.id) renderLateral();
+}
+
+async function salvarPrn(id) {
+  try { toast(`Salvo em ${(await api("POST", `/api/trabalhos/${id}/salvar`)).caminho}`); }
+  catch (err) { toast(err.message, true); }
+}
+
+async function reimprimir(t) {
+  try {
+    const dados = await (await fetch(`/api/trabalhos/${t.id}/bruto`)).arrayBuffer();
+    await api("POST", `/api/impressoras/${t.impressora}/imprimir?origem=${encodeURIComponent("reimpressão do " + String(t.numero).padStart(4, "0"))}`, dados, true);
+  } catch (err) { toast(err.message, true); }
+}
+
+// Troca só a porta (botão "Usar a porta N" do aviso de porta ocupada).
+async function usarPorta(r, porta) {
+  try {
+    atualizarResumo(await api("PUT", `/api/impressoras/${r.id}`, { ...r, porta }));
+    toast(`${r.nome} agora escuta na porta ${porta}`);
+  } catch (err) { toast(err.message, true); }
 }
 
 // ------------------------------------------------------------------ imprimir
@@ -647,8 +758,16 @@ function adicionarEvento(e) {
   ol.prepend(itemEvento(e, true));
 }
 
+function mostrarAvisosGerais(avisos) {
+  const faixa = $("#faixa-geral");
+  faixa.hidden = !avisos?.length;
+  if (!avisos?.length) return;
+  faixa.innerHTML = `${icone("i-alerta")}<span>${avisos.map(esc).join("<br>")}</span><button class="ctl" data-fechar-faixa>Entendi</button>`;
+}
+
 async function carregar() {
   app.impressoras = await api("GET", "/api/impressoras");
+  api("GET", "/api/avisos").then(mostrarAvisosGerais).catch(() => {});
   if (!app.visiveis) {
     let salvos = null;
     try { salvos = JSON.parse(lerLocal("visiveis")); } catch { /* nada salvo */ }
@@ -711,12 +830,13 @@ async function abrirConfig(r) {
   $("#sel-serial").innerHTML = `<option value="">Criar porta virtual (Linux)</option>` + (portas || []).map((p) => `<option>${esc(p)}</option>`).join("");
   $("#sel-pagina").innerHTML = Object.entries(paginas).sort((a, b) => a[0] - b[0]).map(([n, nome]) => `<option value="${n}">${n} · ${esc(nome)}</option>`).join("");
 
-  const c = r || { linguagem: "escpos", conexao: "rede", host: "0.0.0.0", porta: proximaPorta(), baud: 9600, larguraPapel: 80, colunas: 48, paginaCodigo: 2, dpmm: 8, larguraMM: 100, alturaMM: 150, cor: CORES[app.impressoras.length % CORES.length] };
+  const sugerida = r?.conexao === "rede" ? r.porta : await portaLivreSugerida();
+  const c = r || { linguagem: "escpos", conexao: "rede", host: "0.0.0.0", porta: sugerida, baud: 9600, larguraPapel: 80, colunas: 48, paginaCodigo: 2, dpmm: 8, larguraMM: 100, alturaMM: 150, cor: CORES[app.impressoras.length % CORES.length] };
   f.nome.value = c.nome || "";
   f.linguagem.value = c.linguagem;
   f.conexao.value = c.conexao;
   f.host.value = c.host || "0.0.0.0";
-  f.porta.value = c.porta || proximaPorta();
+  f.porta.value = c.porta || sugerida;
   if (c.serial && !(portas || []).includes(c.serial)) $("#sel-serial").insertAdjacentHTML("beforeend", `<option>${esc(c.serial)}</option>`);
   f.serial.value = c.serial || "";
   f.baud.value = String(c.baud || 9600);
@@ -740,19 +860,60 @@ function proximaPorta() {
   return p;
 }
 
+async function portaLivreSugerida() {
+  const p = proximaPorta();
+  try {
+    const sit = await api("GET", `/api/portas/${p}`);
+    return sit.livre ? p : sit.sugestao || p;
+  } catch { return p; }
+}
+
+// Só os campos da conexão e da linguagem escolhidas valem: os outros ficam
+// escondidos e desabilitados, para não travar o envio (uma porta inválida
+// numa impressora serial, por exemplo) nem irem para a configuração.
 function mostrarCamposConfig() {
   const f = $("#form-impressora");
   const ativos = [f.conexao.value, f.linguagem.value];
-  $$("[data-se]", f).forEach((el) => { el.hidden = !ativos.includes(el.dataset.se); });
+  $$("[data-se]", f).forEach((el) => {
+    el.hidden = !ativos.includes(el.dataset.se);
+    el.disabled = el.hidden;
+  });
+  conferirPorta();
+}
+
+// Confere a porta enquanto a pessoa digita: avisa se outra impressora já usa
+// ou se outro programa está nela, e oferece a próxima livre.
+let conferencia = 0;
+async function conferirPorta() {
+  const f = $("#form-impressora");
+  const aviso = $("#aviso-porta");
+  const porta = Number(f.porta.value);
+  f.porta.removeAttribute("aria-invalid");
+  aviso.hidden = true;
+  if (f.conexao.value !== "rede" || !porta) return;
+  const minha = ++conferencia;
+  let sit;
+  try {
+    sit = await api("GET", `/api/portas/${porta}?ignorar=${encodeURIComponent(app.editando?.id || "")}`);
+  } catch { return; }
+  if (minha !== conferencia || sit.livre) return;
+  const motivo = sit.usadaPor
+    ? `A porta ${porta} já é usada pela impressora “${esc(sit.usadaPor)}”.`
+    : porta < 1 || porta > 65535 ? `A porta ${porta} não existe.` : `A porta ${porta} está ocupada por outro programa.`;
+  aviso.innerHTML = `<span>${motivo}</span>${sit.sugestao ? `<button type="button" class="ctl" data-sugestao="${sit.sugestao}">Usar a ${sit.sugestao}</button>` : ""}`;
+  aviso.hidden = false;
+  if (sit.usadaPor) f.porta.setAttribute("aria-invalid", "true");
 }
 
 async function salvarConfig(ev) {
   ev.preventDefault();
   const f = $("#form-impressora");
   const [larguraPapel, colunas] = f.bobina.value.split("-").map(Number);
+  const rede = f.conexao.value === "rede";
   const cfg = {
     nome: f.nome.value.trim(), linguagem: f.linguagem.value, conexao: f.conexao.value,
-    host: f.host.value, porta: Number(f.porta.value), serial: f.serial.value, baud: Number(f.baud.value),
+    // A porta só vale na rede; nas outras conexões não vai para a configuração.
+    host: rede ? f.host.value : "", porta: rede ? Number(f.porta.value) : 0, serial: f.serial.value, baud: Number(f.baud.value),
     pasta: f.pasta.value.trim(), larguraPapel, colunas, paginaCodigo: Number(f.paginaCodigo.value || 2),
     modoComandos: f.modoComandos.value,
     dpmm: Number(f.dpmm.value), larguraMM: Number(f.larguraMM.value), alturaMM: Number(f.alturaMM.value),
@@ -772,7 +933,8 @@ async function salvarConfig(ev) {
     atualizarResumo(r);
     renderBalcao();
     renderPapel(r.id);
-    toast(editando ? "Configuração salva" : `${r.nome} criada${r.erro ? ", mas não iniciou: " + r.erro : ""}`, !!r.erro);
+    const msg = editando ? "Configuração salva" : `${r.nome} criada`;
+    toast(r.erro ? `${msg}, mas não iniciou: ${r.erro}` : msg, !!r.erro);
   } catch (err) {
     $("#erro-form").textContent = err.message;
     $("#erro-form").hidden = false;
@@ -792,14 +954,22 @@ function confirmar(titulo, texto) {
 
 // ------------------------------------------------------------------ tema e zoom
 
-const TEMAS = [["", "automático"], ["claro", "claro"], ["escuro", "escuro"]];
+// O escuro é o padrão; o claro e o "do sistema" continuam à mão.
+const TEMAS = [["escuro", "escuro"], ["claro", "claro"], ["auto", "do sistema"]];
+function temaSalvo() {
+  const t = lerLocal("tema");
+  return TEMAS.some(([v]) => v === t) ? t : "escuro";
+}
 function aplicarTema(t) {
-  if (t) document.documentElement.dataset.tema = t; else delete document.documentElement.dataset.tema;
-  $("#btn-tema").title = "Tema: " + TEMAS.find(([v]) => v === t)[1];
+  document.documentElement.dataset.tema = t;
+  const nome = TEMAS.find(([v]) => v === t)[1];
+  $("#btn-tema").title = `Tema: ${nome} (clique para trocar)`;
+  $("#btn-tema").setAttribute("aria-label", `Tema ${nome}. Trocar o tema`);
 }
 function aplicarZoom() {
   document.documentElement.style.setProperty("--zoom", app.zoom);
   gravarLocal("zoom", app.zoom);
+  $("#zoom-valor").textContent = Math.round(app.zoom * 100) + "%";
   app.impressoras.forEach((r) => atualizarColuna(r));
 }
 
@@ -820,6 +990,15 @@ function ligarEventos() {
     const alvo = e.target.closest("[data-acao]");
     const papel = e.target.closest(".papel");
     if (papel) { abrirInspetor(papel.closest(".trabalho").dataset.trabalho); return; }
+    const acaoTrabalho = e.target.closest("[data-t]");
+    if (acaoTrabalho) {
+      const id = Number(acaoTrabalho.closest(".trabalho").dataset.trabalho);
+      const t = (app.trabalhos[coluna.dataset.id] || []).find((x) => x.id === id);
+      if (acaoTrabalho.dataset.t === "inspecionar") abrirInspetor(id);
+      else if (acaoTrabalho.dataset.t === "baixar") salvarPrn(id);
+      else if (t) reimprimir(t);
+      return;
+    }
     if (!alvo || !r) return;
     alvo.dataset.chave = `${r.id}:${alvo.dataset.acao}`;
     switch (alvo.dataset.acao) {
@@ -831,6 +1010,9 @@ function ligarEventos() {
       case "normalizar": mudarEstado(r.id, NORMAL); break;
       case "exemplo": imprimirAmostra(r.id, "exemplo"); break;
       case "ligar": mudarEstado(r.id, { ligada: true }); break;
+      case "limpar": limparPapel(r); break;
+      case "configurar": abrirConfig(r); break;
+      case "usar-porta": usarPorta(r, Number(alvo.dataset.porta)); break;
     }
   });
   $("#balcao").addEventListener("change", (e) => {
@@ -866,6 +1048,10 @@ function ligarEventos() {
     e.target.value = "";
   };
 
+  $("#faixa-geral").addEventListener("click", (e) => {
+    if (e.target.closest("[data-fechar-faixa]")) $("#faixa-geral").hidden = true;
+  });
+
   // Painel lateral
   $("#lat-fechar").onclick = fecharLateral;
   $("#veu").onclick = fecharLateral;
@@ -883,15 +1069,8 @@ function ligarEventos() {
     const acao = e.target.closest("[data-l]")?.dataset.l;
     const t = app.lateral?.trabalho;
     if (!acao || !t) return;
-    if (acao === "salvar") {
-      try { toast(`Salvo em ${(await api("POST", `/api/trabalhos/${t.id}/salvar`)).caminho}`); }
-      catch (err) { toast(err.message, true); }
-    } else if (acao === "reimprimir") {
-      const dados = await (await fetch(`/api/trabalhos/${t.id}/bruto`)).arrayBuffer();
-      fecharLateral();
-      await api("POST", `/api/impressoras/${t.impressora}/imprimir?origem=${encodeURIComponent("reimpressão do " + String(t.numero).padStart(4, "0"))}`, dados, true)
-        .catch((err) => toast(err.message, true));
-    }
+    if (acao === "salvar") salvarPrn(t.id);
+    else if (acao === "reimprimir") { fecharLateral(); reimprimir(t); }
   });
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && app.lateral && !$("#pop").matches(":popover-open") && !document.querySelector("dialog[open]")) fecharLateral();
@@ -900,6 +1079,17 @@ function ligarEventos() {
   // Configuração
   $("#form-impressora").addEventListener("change", (e) => {
     if (e.target.name === "conexao" || e.target.name === "linguagem") mostrarCamposConfig();
+  });
+  let esperaPorta;
+  $("#form-impressora").porta.addEventListener("input", () => {
+    clearTimeout(esperaPorta);
+    esperaPorta = setTimeout(conferirPorta, 250);
+  });
+  $("#aviso-porta").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-sugestao]");
+    if (!b) return;
+    $("#form-impressora").porta.value = b.dataset.sugestao;
+    conferirPorta();
   });
   $("#form-impressora").addEventListener("submit", salvarConfig);
   // Ao fechar um diálogo o foco volta ao botão que o abriu; sem teclado, não precisa do anel.
@@ -918,16 +1108,18 @@ function ligarEventos() {
 
   // Tema e zoom
   $("#btn-tema").onclick = () => {
-    const i = TEMAS.findIndex(([v]) => v === (lerLocal("tema") || ""));
+    const i = TEMAS.findIndex(([v]) => v === temaSalvo());
     const novo = TEMAS[(i + 1) % TEMAS.length][0];
     gravarLocal("tema", novo);
     aplicarTema(novo);
   };
   $("#zoom-mais").onclick = () => { app.zoom = Math.min(2.2, +(app.zoom + 0.1).toFixed(2)); aplicarZoom(); };
   $("#zoom-menos").onclick = () => { app.zoom = Math.max(0.6, +(app.zoom - 0.1).toFixed(2)); aplicarZoom(); };
+  $("#zoom-valor").onclick = () => { app.zoom = 1; aplicarZoom(); };
 }
 
-aplicarTema(lerLocal("tema") || "");
+aplicarTema(temaSalvo());
 document.documentElement.style.setProperty("--zoom", app.zoom);
+$("#zoom-valor").textContent = Math.round(app.zoom * 100) + "%";
 ligarEventos();
 carregar().then(conectarAoVivo).catch((err) => toast("Não foi possível falar com o emulador: " + err.message, true));

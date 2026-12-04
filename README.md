@@ -147,6 +147,8 @@ testes** mostra os comandos prontos para a impressora selecionada.
 | POST | `/api/impressoras/{id}/imprimir` | imprime o corpo da requisição |
 | GET | `/api/trabalhos/{id}` e `/bruto` | detalhe com comandos / bytes originais |
 | GET | `/api/notificacoes` | eventos ao vivo (SSE) |
+| GET | `/api/portas/{porta}` | se a porta está livre, com quem está e uma porta livre para sugerir (`ignorar={id}`) |
+| GET | `/api/avisos` | avisos da abertura (por exemplo, configuração corrompida que foi guardada à parte) |
 
 ## Segurança
 

@@ -77,9 +77,13 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	// Ao fechar, as conexões ao vivo da tela (SSE) precisam acabar na hora;
+	// sem isso o Shutdown esperava o limite inteiro antes de soltar as portas.
+	ctxServidor, fecharConexoes := context.WithCancel(context.Background())
 	srv := &http.Server{
 		Handler:           web.Protegido(web.Rotas(g), web.HostLocal(*host)),
 		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return ctxServidor },
 	}
 	go func() {
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -88,6 +92,9 @@ func main() {
 	}()
 
 	fmt.Printf("Bobina rodando em %s\nConfiguração: %s\n", url, *arquivo)
+	for _, aviso := range g.Avisos() {
+		fmt.Println("AVISO:", aviso)
+	}
 	for _, r := range g.Lista() {
 		situacao := r.Endereco
 		if r.Erro != "" {
@@ -115,10 +122,13 @@ func main() {
 	}
 
 	fmt.Println("Encerrando…")
+	// Primeiro as impressoras, para as portas ficarem livres mesmo que a
+	// tela demore a desligar.
+	g.Encerrar()
+	fecharConexoes()
 	ctx, cancelar := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancelar()
 	_ = srv.Shutdown(ctx)
-	g.Encerrar()
 }
 
 func sair(err error) {

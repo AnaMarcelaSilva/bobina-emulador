@@ -53,6 +53,19 @@ func Rotas(g *impressora.Gerenciador) http.Handler {
 		responder(w, escpos.PaginasDisponiveis())
 	})
 	m.HandleFunc("GET /api/notificacoes", s.notificacoes)
+	m.HandleFunc("GET /api/avisos", func(w http.ResponseWriter, r *http.Request) {
+		responder(w, g.Avisos())
+	})
+	// Confere uma porta enquanto a pessoa digita na configuração:
+	// /api/portas/9102?ignorar=cozinha
+	m.HandleFunc("GET /api/portas/{porta}", func(w http.ResponseWriter, r *http.Request) {
+		porta, err := strconv.Atoi(r.PathValue("porta"))
+		if err != nil {
+			falhar(w, http.StatusBadRequest, fmt.Errorf("porta inválida: %q", r.PathValue("porta")))
+			return
+		}
+		responder(w, g.ConferirPorta(porta, r.URL.Query().Get("ignorar")))
+	})
 
 	ui, _ := fs.Sub(arquivosUI, "ui")
 	m.Handle("GET /", http.FileServerFS(ui))

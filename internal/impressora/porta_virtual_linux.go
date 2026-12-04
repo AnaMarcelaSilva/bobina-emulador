@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/creack/pty"
@@ -32,6 +33,16 @@ func criarPortaVirtual(id string) (portaVirtual, error) {
 	}
 
 	atalho := filepath.Join(os.TempDir(), "bobina-"+id)
+	// Outro Bobina aberto (o instalado e um "go run", ou os testes) com uma
+	// impressora de mesmo id: apagar o atalho dele quebraria a serial que o
+	// sistema testado está usando lá. Só um atalho velho é substituído.
+	if alvo, err := os.Readlink(atalho); err == nil {
+		if pid := outroBobinaCom(alvo); pid != 0 {
+			mestre.Close()
+			escravo.Close()
+			return portaVirtual{}, fmt.Errorf("o caminho %s já é a serial de outro Bobina aberto (processo %d); feche o outro ou use outra impressora", atalho, pid)
+		}
+	}
 	_ = os.Remove(atalho)
 	descricao := escravo.Name()
 	if os.Symlink(escravo.Name(), atalho) == nil {
@@ -45,12 +56,22 @@ func criarPortaVirtual(id string) (portaVirtual, error) {
 	// marca de exclusivo (TIOCEXCL) que a biblioteca serial pede nunca sairia
 	// sozinha: o vigia abaixo tira a marca quando ninguém mais está com a
 	// porta aberta, como acontece numa serial de verdade.
-	parada := make(chan struct{})
-	go vigiarExclusivo(escravo, parada)
+	parada, vigiaParou := make(chan struct{}), make(chan struct{})
+	nomeEscravo := escravo.Name()
+	fdEscravo := int(escravo.Fd())
+	go func() {
+		defer close(vigiaParou)
+		vigiarExclusivo(fdEscravo, nomeEscravo, parada)
+	}()
 	limpar := func() {
+		// Espera o vigia sair antes de fechar: senão ele poderia mexer num
+		// descritor já fechado (ou reaproveitado por outro arquivo).
 		close(parada)
+		<-vigiaParou
 		escravo.Close()
-		if atalho != "" {
+		// Só apaga o atalho se ele ainda aponta para esta porta: outro Bobina
+		// aberto com uma impressora de mesmo id pode ter criado o dele.
+		if alvo, err := os.Readlink(atalho); atalho != "" && err == nil && alvo == nomeEscravo {
 			os.Remove(atalho)
 		}
 	}
@@ -60,10 +81,17 @@ func criarPortaVirtual(id string) (portaVirtual, error) {
 // vigiarExclusivo tira o modo exclusivo da porta quando o programa que o
 // pediu já fechou a porta (ou morreu sem fechar). Enquanto ele estiver
 // conectado, a exclusividade continua valendo.
-func vigiarExclusivo(escravo *os.File, parada <-chan struct{}) {
-	fd := int(escravo.Fd())
+//
+// Pelo mesmo motivo (o emulador segura o lado escravo), respostas de status
+// que o sistema pediu e não leu antes de fechar ficariam na fila e seriam
+// entregues ao próximo programa que abrisse a porta, ou encheriam o buffer
+// até travar a escrita. Numa serial de verdade, o que chega com a porta
+// fechada se perde: o vigia descarta essa sobra quando ninguém está com a
+// porta aberta.
+func vigiarExclusivo(fd int, caminho string, parada <-chan struct{}) {
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
+	sobraAntes := false
 	for {
 		select {
 		case <-parada:
@@ -71,11 +99,48 @@ func vigiarExclusivo(escravo *os.File, parada <-chan struct{}) {
 		case <-t.C:
 		}
 		exclusivo, err := unix.IoctlGetInt(fd, unix.TIOCGEXCL)
-		if err != nil || exclusivo == 0 || alguemComAPorta(escravo.Name()) {
+		pendente, _ := unix.IoctlGetInt(fd, unix.TIOCINQ)
+		sobra := pendente > 0
+		precisaOlhar := (err == nil && exclusivo != 0) || (sobra && sobraAntes)
+		sobraAntes = sobra
+		if !precisaOlhar || alguemComAPorta(caminho) {
 			continue
 		}
-		_ = unix.IoctlSetInt(fd, unix.TIOCNXCL, 0)
+		if err == nil && exclusivo != 0 {
+			_ = unix.IoctlSetInt(fd, unix.TIOCNXCL, 0)
+		}
+		if sobra {
+			_ = unix.IoctlSetInt(fd, unix.TCFLSH, unix.TCIFLUSH)
+			sobraAntes = false
+		}
 	}
+}
+
+// outroBobinaCom diz qual outro processo do Bobina está segurando a porta
+// (o Bobina mantém o lado escravo aberto enquanto a impressora existe).
+func outroBobinaCom(caminho string) int {
+	if _, err := os.Stat(caminho); err != nil {
+		return 0 // a porta nem existe mais: o atalho é velho
+	}
+	eu := os.Getpid()
+	processos, _ := filepath.Glob("/proc/[0-9]*")
+	for _, dir := range processos {
+		var pid int
+		if _, err := fmt.Sscanf(dir, "/proc/%d", &pid); err != nil || pid == eu {
+			continue
+		}
+		nome, err := os.ReadFile(filepath.Join(dir, "comm"))
+		if err != nil || !strings.HasPrefix(strings.TrimSpace(string(nome)), "bobina") {
+			continue
+		}
+		fds, _ := os.ReadDir(filepath.Join(dir, "fd"))
+		for _, f := range fds {
+			if alvo, err := os.Readlink(filepath.Join(dir, "fd", f.Name())); err == nil && alvo == caminho {
+				return pid
+			}
+		}
+	}
+	return 0
 }
 
 // alguemComAPorta procura, em /proc, outro processo com a porta aberta.

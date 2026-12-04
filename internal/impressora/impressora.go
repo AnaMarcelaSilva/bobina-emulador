@@ -2,6 +2,7 @@ package impressora
 
 import (
 	"fmt"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -24,6 +25,11 @@ type conexao interface {
 type Impressora struct {
 	g *Gerenciador
 
+	// ciclo garante que ligar, desligar e reconfigurar aconteçam um de cada
+	// vez: sem ele, dois cliques rápidos abriam duas conexões e uma ficava
+	// esquecida, segurando a porta.
+	ciclo sync.Mutex
+
 	mu        sync.Mutex
 	cfg       Config
 	trabalhos []*Trabalho
@@ -31,19 +37,26 @@ type Impressora struct {
 	con       conexao
 	endereco  string // onde ela está escutando, para mostrar ao usuário
 	erro      string // por que não conseguiu escutar
+	sugestao  int    // porta livre para sugerir quando a configurada está ocupada
 	sessoes   map[*Sessao]bool
 	removida  bool
+	geracao   int // muda a cada parar/iniciar; tentativas antigas desistem
 	contador  int // numera os trabalhos desta impressora: 1, 2, 3...
+	impressos int // trabalhos que saíram no papel desde a última limpeza
 }
 
 // Resumo é o que a tela precisa saber de uma impressora.
 type Resumo struct {
 	Config
-	Endereco  string          `json:"endereco"`
-	Erro      string          `json:"erro,omitempty"`
-	Conexoes  int             `json:"conexoes"`
-	Trabalhos int             `json:"trabalhos"`
-	Respostas []LinhaResposta `json:"respostas"`
+	Endereco string `json:"endereco"`
+	Erro     string `json:"erro,omitempty"`
+	// PortaSugerida é uma porta livre para trocar quando a configurada está
+	// ocupada (por outra impressora ou outro programa).
+	PortaSugerida int             `json:"portaSugerida,omitempty"`
+	Conexoes      int             `json:"conexoes"`
+	Trabalhos     int             `json:"trabalhos"`
+	Impressos     int             `json:"impressos"`
+	Respostas     []LinhaResposta `json:"respostas"`
 }
 
 // Config devolve uma cópia da configuração atual.
@@ -57,12 +70,14 @@ func (i *Impressora) Resumo() Resumo {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	return Resumo{
-		Config:    i.cfg,
-		Endereco:  i.endereco,
-		Erro:      i.erro,
-		Conexoes:  len(i.sessoes),
-		Trabalhos: len(i.trabalhos),
-		Respostas: TabelaRespostas(i.cfg),
+		Config:        i.cfg,
+		Endereco:      i.endereco,
+		Erro:          i.erro,
+		PortaSugerida: i.sugestao,
+		Conexoes:      len(i.sessoes),
+		Trabalhos:     len(i.trabalhos),
+		Impressos:     i.impressos,
+		Respostas:     TabelaRespostas(i.cfg),
 	}
 }
 
@@ -70,21 +85,72 @@ func (i *Impressora) Resumo() Resumo {
 // porta nem aceita conexão; na serial e na pasta a porta continua lá, mas
 // ninguém responde.
 func (i *Impressora) iniciar() {
+	i.ciclo.Lock()
+	defer i.ciclo.Unlock()
+	i.iniciarNoCiclo()
+}
+
+// parar fecha a conexão e as sessões abertas.
+func (i *Impressora) parar() {
+	i.ciclo.Lock()
+	defer i.ciclo.Unlock()
+	i.pararNoCiclo()
+}
+
+// reiniciar fecha e abre de novo, sem deixar outra troca entrar no meio.
+func (i *Impressora) reiniciar(antes func()) {
+	i.ciclo.Lock()
+	defer i.ciclo.Unlock()
+	i.pararNoCiclo()
+	if antes != nil {
+		antes()
+	}
+	i.iniciarNoCiclo()
+}
+
+func (i *Impressora) iniciarNoCiclo() {
 	cfg := i.Config()
+	i.mu.Lock()
+	parada := i.removida || i.g.encerrado.Load()
+	i.mu.Unlock()
+	if parada {
+		return
+	}
 	con, endereco, err := iniciarConexao(i, cfg)
 	i.mu.Lock()
-	i.con, i.endereco, i.erro = con, endereco, ""
+	i.geracao++
+	geracao := i.geracao
+	i.con, i.endereco, i.erro, i.sugestao = con, endereco, "", 0
 	if err != nil {
 		i.erro = err.Error()
+		i.sugestao = sugestaoDoErro(err)
 	}
 	i.mu.Unlock()
 	if err != nil {
-		i.evento("erro", "Não foi possível iniciar: "+err.Error()+". Tentando de novo a cada 3 s.", "", 0)
-		i.tentarDeNovo(cfg)
+		i.evento("erro", "Não foi possível iniciar: "+err.Error()+" Tentando de novo a cada 3 s.", "", 0)
+		i.tentarDeNovo(cfg, geracao)
 	} else if con != nil {
 		i.evento("conexao", "Escutando em "+endereco, "", 0)
 	}
 	i.notificar()
+}
+
+func (i *Impressora) pararNoCiclo() {
+	i.mu.Lock()
+	con := i.con
+	i.con = nil
+	i.geracao++ // cancela tentativas pendentes
+	var sessoes []*Sessao
+	for s := range i.sessoes {
+		sessoes = append(sessoes, s)
+	}
+	i.mu.Unlock()
+	if con != nil {
+		con.Parar()
+	}
+	for _, s := range sessoes {
+		s.Encerrar()
+	}
 }
 
 func iniciarConexao(i *Impressora, cfg Config) (conexao, string, error) {
@@ -103,59 +169,71 @@ func iniciarConexao(i *Impressora, cfg Config) (conexao, string, error) {
 }
 
 // tentarDeNovo religa a impressora quando a porta estava ocupada (outro
-// programa, ou uma instância anterior ainda fechando). Desiste quando a
-// configuração muda, a impressora é desligada ou removida.
-func (i *Impressora) tentarDeNovo(cfg Config) {
+// programa, outra impressora, ou uma instância anterior ainda fechando).
+// Desiste quando a impressora é parada, reconfigurada, removida ou o
+// programa fecha: qualquer uma dessas coisas muda a geração.
+func (i *Impressora) tentarDeNovo(cfg Config, geracao int) {
 	time.AfterFunc(3*time.Second, func() {
-		// O estado do painel pode mudar à vontade; só a configuração importa.
-		aindaPrecisa := func() bool {
-			atual := i.cfg
-			atual.Estado = cfg.Estado
-			return atual == cfg && i.con == nil && i.erro != "" && !i.removida &&
-				(i.cfg.Conexao != Rede || i.cfg.Estado.Ligada)
-		}
+		i.ciclo.Lock()
+		defer i.ciclo.Unlock()
 		i.mu.Lock()
-		precisa := aindaPrecisa()
+		valendo := i.geracao == geracao && i.con == nil && !i.removida && !i.g.encerrado.Load()
 		i.mu.Unlock()
-		if !precisa {
+		if !valendo {
 			return
 		}
+		cfg = i.Config() // o estado do painel pode ter mudado
 		con, endereco, err := iniciarConexao(i, cfg)
 		if err != nil {
-			i.tentarDeNovo(cfg)
+			i.mu.Lock()
+			mudou := i.erro != err.Error()
+			i.erro, i.sugestao = err.Error(), sugestaoDoErro(err)
+			i.mu.Unlock()
+			if mudou {
+				i.notificar()
+			}
+			i.tentarDeNovo(cfg, geracao)
 			return
 		}
 		i.mu.Lock()
-		if !aindaPrecisa() {
-			i.mu.Unlock()
-			if con != nil {
-				con.Parar()
-			}
-			return
-		}
-		i.con, i.endereco, i.erro = con, endereco, ""
+		i.con, i.endereco, i.erro, i.sugestao = con, endereco, "", 0
 		i.mu.Unlock()
-		i.evento("conexao", "Porta liberada. Escutando em "+endereco, "", 0)
+		if con != nil {
+			i.evento("conexao", "Porta liberada. Escutando em "+endereco, "", 0)
+		}
 		i.notificar()
 	})
 }
 
-// parar fecha a conexão e as sessões abertas.
-func (i *Impressora) parar() {
+// definirErro mostra (ou tira, com texto vazio) um problema que apareceu com
+// a conexão já aberta, como a pasta vigiada que sumiu.
+func (i *Impressora) definirErro(texto string) {
 	i.mu.Lock()
-	con := i.con
-	i.con = nil
-	var sessoes []*Sessao
-	for s := range i.sessoes {
-		sessoes = append(sessoes, s)
-	}
+	mudou := i.erro != texto
+	i.erro = texto
 	i.mu.Unlock()
-	if con != nil {
-		con.Parar()
+	if !mudou {
+		return
 	}
-	for _, s := range sessoes {
-		s.Encerrar()
+	if texto != "" {
+		i.evento("erro", texto, "", 0)
+	} else {
+		i.evento("conexao", "Conexão normalizada", "", 0)
 	}
+	i.notificar()
+}
+
+// protegido evita que um defeito ao ler ou desenhar um trabalho derrube o
+// programa inteiro (e as outras impressoras junto): vira um erro na atividade.
+func (i *Impressora) protegido(onde string) {
+	if r := recover(); r != nil {
+		i.protegidoValor(onde, r)
+	}
+}
+
+func (i *Impressora) protegidoValor(onde string, r any) {
+	i.evento("erro", fmt.Sprintf("Erro interno ao %s: %v. O trabalho foi descartado; as outras impressoras continuam.", onde, r),
+		string(debug.Stack()), 0)
 }
 
 func (i *Impressora) registrarSessao(s *Sessao, ativa bool) {
@@ -198,8 +276,7 @@ func (i *Impressora) AlterarEstado(mudar func(*Estado), motivo string) {
 	i.evento("estado", motivo, "", 0)
 	// Ligar ou desligar uma impressora de rede abre ou fecha a porta.
 	if antes.Ligada != depois.Ligada && i.Config().Conexao == Rede {
-		i.parar()
-		i.iniciar()
+		i.reiniciar(nil)
 	}
 	for _, s := range sessoes {
 		go s.enviarASB(depois)
@@ -257,25 +334,25 @@ func (i *Impressora) novoTrabalho(dados []byte, origem string, modo escpos.Modo)
 		Linguagem:  cfg.Linguagem,
 		bruto:      append([]byte{}, dados...),
 	}
-	if cfg.Linguagem == ZPL {
-		e := zpl.Desenhar(dados, zpl.Midia{Dpmm: cfg.Dpmm, LarguraMM: cfg.LarguraMM, AlturaMM: cfg.AlturaMM})
-		t.Visual, t.Texto, t.Avisos, t.Quantidade = e.SVG, e.Texto, e.Avisos, e.Quantidade
-		t.LarguraMM = float64(e.Largura) / float64(max(cfg.Dpmm, 1))
-		t.AlturaMM = float64(e.Altura) / float64(max(cfg.Dpmm, 1))
-	} else {
-		t.ModoComandos = nomeModoConfig(modo)
-		c := escpos.Desenhar(escpos.LerNoModo(dados, modo), escpos.Papel{
-			Colunas: cfg.Colunas, Pontos: pontosDoPapel(cfg.LarguraPapel), PaginaCodigo: cfg.PaginaCodigo,
-		})
-		t.Visual, t.Texto, t.Avisos = c.HTML, c.Texto, c.Avisos
-		t.LarguraMM = float64(cfg.LarguraPapel)
-	}
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Visual = ""
+				t.Avisos = append(t.Avisos, fmt.Sprintf("O Bobina não conseguiu desenhar este trabalho (%v). Os bytes estão guardados: use Bytes e Salvar .prn.", r))
+				i.evento("erro", fmt.Sprintf("Erro interno ao desenhar: %v", r), string(debug.Stack()), 0)
+			}
+		}()
+		i.desenhar(t, dados, cfg, modo)
+	}()
 	t.Motivo = cfg.Estado.MotivoNaoImprime(cfg.Linguagem)
 	t.Impresso = t.Motivo == ""
 
 	i.mu.Lock()
 	i.contador++
 	t.Numero = i.contador
+	if t.Impresso {
+		i.impressos++
+	}
 	i.trabalhos = append(i.trabalhos, t)
 	if len(i.trabalhos) > maxTrabalhos {
 		i.trabalhos = i.trabalhos[len(i.trabalhos)-maxTrabalhos:]
@@ -294,6 +371,22 @@ func (i *Impressora) novoTrabalho(dados []byte, origem string, modo escpos.Modo)
 	i.g.publicar(Notificacao{Tipo: "trabalho", Impressora: cfg.ID, Dados: t})
 	i.notificar()
 	return t
+}
+
+func (i *Impressora) desenhar(t *Trabalho, dados []byte, cfg Config, modo escpos.Modo) {
+	if cfg.Linguagem == ZPL {
+		e := zpl.Desenhar(dados, zpl.Midia{Dpmm: cfg.Dpmm, LarguraMM: cfg.LarguraMM, AlturaMM: cfg.AlturaMM})
+		t.Visual, t.Texto, t.Avisos, t.Quantidade = e.SVG, e.Texto, e.Avisos, e.Quantidade
+		t.LarguraMM = float64(e.Largura) / float64(max(cfg.Dpmm, 1))
+		t.AlturaMM = float64(e.Altura) / float64(max(cfg.Dpmm, 1))
+	} else {
+		t.ModoComandos = nomeModoConfig(modo)
+		c := escpos.Desenhar(escpos.LerNoModo(dados, modo), escpos.Papel{
+			Colunas: cfg.Colunas, Pontos: pontosDoPapel(cfg.LarguraPapel), PaginaCodigo: cfg.PaginaCodigo,
+		})
+		t.Visual, t.Texto, t.Avisos = c.HTML, c.Texto, c.Avisos
+		t.LarguraMM = float64(cfg.LarguraPapel)
+	}
 }
 
 // pontosDoPapel é a largura da cabeça de impressão em pontos (203 dpi).
@@ -342,12 +435,12 @@ func (i *Impressora) Eventos() []Evento {
 	return r
 }
 
-// Limpar apaga trabalhos e atividade e zera a contagem: a próxima
-// impressão volta a ser a 0001.
+// Limpar apaga trabalhos e atividade e zera as contagens: a próxima
+// impressão volta a ser a 0001 e o contador de impressos volta a zero.
 func (i *Impressora) Limpar() {
 	i.mu.Lock()
 	i.trabalhos, i.eventos = nil, nil
-	i.contador = 0
+	i.contador, i.impressos = 0, 0
 	i.mu.Unlock()
 	i.notificar()
 }

@@ -50,6 +50,13 @@ func (s *Sessao) Receber(dados []byte) {
 	if s.fim {
 		return
 	}
+	// Bytes que façam o leitor falhar descartam este trabalho, não o programa.
+	defer func() {
+		if r := recover(); r != nil {
+			s.buf, s.lido = nil, 0
+			s.imp.protegidoValor("ler os comandos", r)
+		}
+	}()
 	cfg := s.imp.Config()
 	if !cfg.Estado.Ligada {
 		s.imp.evento("aviso", fmt.Sprintf("%d bytes chegaram com a impressora desligada e foram descartados", len(dados)), s.origem, 0)
@@ -78,8 +85,9 @@ func (s *Sessao) Encerrar() {
 	if s.ocioso != nil {
 		s.ocioso.Stop()
 	}
+	defer s.imp.registrarSessao(s, false)
+	defer s.imp.protegido("fechar o trabalho")
 	s.fecharTrabalho()
-	s.imp.registrarSessao(s, false)
 }
 
 func (s *Sessao) reiniciarOcioso() {
@@ -92,6 +100,7 @@ func (s *Sessao) reiniciarOcioso() {
 	s.ocioso = time.AfterFunc(tempoOcioso, func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		defer s.imp.protegido("fechar o trabalho")
 		if !s.fim {
 			s.fecharTrabalho()
 		}

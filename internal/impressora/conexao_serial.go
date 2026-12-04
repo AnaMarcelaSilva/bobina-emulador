@@ -70,18 +70,16 @@ func iniciarSerial(imp *Impressora, cfg Config) (conexao, string, error) {
 
 func (p *portaSerial) Parar() {
 	close(p.parada)
-	p.rw.Close()
-	// A leitura costuma soltar na hora; o limite evita travar se o sistema
-	// operacional demorar a liberar a porta.
-	pronto := make(chan struct{})
-	go func() { p.terminou.Wait(); close(pronto) }()
-	select {
-	case <-pronto:
-	case <-time.After(time.Second):
-	}
+	// Na porta virtual, a leitura do lado mestre só solta quando o lado
+	// escravo fecha: fechar o escravo primeiro faz tudo terminar na hora
+	// (antes, cada serial virtual atrasava o desligar em 1 s).
 	if p.limpar != nil {
 		p.limpar()
 	}
+	p.rw.Close()
+	// O limite evita travar se o sistema operacional demorar a liberar uma
+	// porta física.
+	esperar(&p.terminou, time.Second)
 }
 
 // PortasSeriais lista as portas do computador, para a tela de configuração.
